@@ -139,6 +139,25 @@ func (s *ExpenseService) ListTransactions(userID uint, limit int, startDate, end
 	return s.expenseDAO.ListTransactions(userID, limit, startDate, endDate, walletID, q, categoryID)
 }
 
+func (s *ExpenseService) ListBotMessages(limit int) ([]models.BotMessage, error) {
+	return s.expenseDAO.ListBotMessages(limit)
+}
+
+func (s *ExpenseService) RecordBotMessage(chatID, telegramMessageID, message, msgType string, createdAt time.Time) error {
+	botMessage := models.BotMessage{
+		ChatID:            chatID,
+		TelegramMessageID: telegramMessageID,
+		Message:           message,
+		Type:              msgType,
+		CreatedAt:         createdAt,
+	}
+	return s.expenseDAO.CreateBotMessage(&botMessage)
+}
+
+func (s *ExpenseService) DeleteBotMessagesByChatAndType(chatID, msgType string) (bool, error) {
+	return s.expenseDAO.DeleteBotMessagesByChatAndType(chatID, msgType)
+}
+
 func (s *ExpenseService) Summary(userID uint) (map[string]any, error) {
 	monthStart := time.Now().UTC().AddDate(0, 0, -time.Now().UTC().Day()+1).Truncate(24 * time.Hour)
 	monthlyTotal, err := s.expenseDAO.MonthlyTotal(userID, monthStart)

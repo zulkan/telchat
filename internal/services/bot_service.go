@@ -9,17 +9,13 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-)
 
-type BotMessage struct {
-	From      string `json:"from"`
-	Message   string `json:"message"`
-	Timestamp string `json:"timestamp"`
-	Type      string `json:"type"`
-}
+	"telchat-go/internal/models"
+)
 
 type TelegramUpdate struct {
 	UpdateID int64            `json:"update_id"`
@@ -55,12 +51,12 @@ type telegramUpdatesResponse struct {
 }
 
 type BotService struct {
-	mu                   sync.RWMutex
-	messages             []BotMessage
-	httpClient           *http.Client
-	botToken             string
-	updateMode           string
-	verificationMessages map[string][]string
+	mu             sync.RWMutex
+	httpClient     *http.Client
+	pollHTTPClient *http.Client
+	botToken       string
+	updateMode     string
+	expSvc         ExpenseServiceInterface
 }
 
 func NewBotService(botToken, updateMode string) *BotService {
@@ -70,12 +66,23 @@ func NewBotService(botToken, updateMode string) *BotService {
 	}
 
 	return &BotService{
-		messages:             make([]BotMessage, 0, 32),
-		httpClient:           &http.Client{Timeout: 10 * time.Second},
-		botToken:             strings.TrimSpace(botToken),
-		updateMode:           mode,
-		verificationMessages: make(map[string][]string),
+		httpClient:     &http.Client{Timeout: 10 * time.Second},
+		pollHTTPClient: &http.Client{},
+		botToken:       strings.TrimSpace(botToken),
+		updateMode:     mode,
 	}
+}
+
+func (s *BotService) SetExpenseService(expSvc ExpenseServiceInterface) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expSvc = expSvc
+}
+
+func (s *BotService) expenseService() ExpenseServiceInterface {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.expSvc
 }
 
 func (s *BotService) Run(ctx context.Context) error {
@@ -143,19 +150,12 @@ func (s *BotService) Status() map[string]string {
 	return map[string]string{"status": status, "message": msg, "update_mode": s.updateMode}
 }
 
-func (s *BotService) Messages(limit int) []BotMessage {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if limit <= 0 || limit > len(s.messages) {
-		limit = len(s.messages)
+func (s *BotService) Messages(limit int) ([]models.BotMessage, error) {
+	expSvc := s.expenseService()
+	if expSvc == nil {
+		return nil, fmt.Errorf("transaction service is not ready")
 	}
-	start := len(s.messages) - limit
-	if start < 0 {
-		start = 0
-	}
-	out := make([]BotMessage, 0, len(s.messages[start:]))
-	out = append(out, s.messages[start:]...)
-	return out
+	return expSvc.ListBotMessages(limit)
 }
 
 func (s *BotService) SendMessage(chatID, text string) error {
@@ -171,11 +171,15 @@ func (s *BotService) SendMessage(chatID, text string) error {
 	if err != nil {
 		return err
 	}
-	s.recordMessage(chatID, text, "outbound")
+	messageID := ""
+	createdAt := time.Now().UTC()
 	if resp.Result != nil {
-		s.recordMessage(chatID, fmt.Sprintf("telegram_message_id=%d", resp.Result.MessageID), "delivery")
+		messageID = strconv.FormatInt(resp.Result.MessageID, 10)
+		if resp.Result.Date > 0 {
+			createdAt = time.Unix(resp.Result.Date, 0).UTC()
+		}
 	}
-	return nil
+	return s.recordMessage(chatID, messageID, text, "outbound", createdAt)
 }
 
 func (s *BotService) SendVerificationMessage(phoneNumber, message string) (map[string]any, error) {
@@ -189,14 +193,15 @@ func (s *BotService) SendVerificationMessage(phoneNumber, message string) (map[s
 	}
 
 	messageID := ""
+	createdAt := time.Now().UTC()
 	if resp.Result != nil {
-		messageID = fmt.Sprintf("%d", resp.Result.MessageID)
+		messageID = strconv.FormatInt(resp.Result.MessageID, 10)
+		if resp.Result.Date > 0 {
+			createdAt = time.Unix(resp.Result.Date, 0).UTC()
+		}
 	}
-	s.recordMessage(phone, message, "verification")
-	if messageID != "" {
-		s.mu.Lock()
-		s.verificationMessages[phone] = append(s.verificationMessages[phone], messageID)
-		s.mu.Unlock()
+	if err := s.recordMessage(phone, messageID, message, "verification", createdAt); err != nil {
+		return nil, err
 	}
 
 	result := map[string]any{
@@ -214,28 +219,15 @@ func (s *BotService) DeleteVerificationMessages(phoneNumber string) bool {
 		return false
 	}
 
-	s.mu.Lock()
-	ids := append([]string(nil), s.verificationMessages[phone]...)
-	delete(s.verificationMessages, phone)
-	s.mu.Unlock()
-
-	deleted := false
-	for range ids {
-		deleted = true
+	expSvc := s.expenseService()
+	if expSvc == nil {
+		return false
 	}
-
-	s.mu.Lock()
-	filtered := s.messages[:0]
-	for _, m := range s.messages {
-		if m.From == phone && m.Type == "verification" {
-			deleted = true
-			continue
-		}
-		filtered = append(filtered, m)
+	deleted, err := expSvc.DeleteBotMessagesByChatAndType(phone, "verification")
+	if err != nil {
+		log.Printf("delete verification messages failed: %v", err)
+		return false
 	}
-	s.messages = filtered
-	s.mu.Unlock()
-
 	return deleted
 }
 
@@ -250,14 +242,17 @@ func (s *BotService) HandleWebhookUpdate(update TelegramUpdate) error {
 		body = "[non-text message]"
 	}
 	ts := time.Now().UTC().Format(time.RFC3339)
+	txDate := time.Now().UTC()
 	if msg.Date > 0 {
-		ts = time.Unix(msg.Date, 0).UTC().Format(time.RFC3339)
+		txDate = time.Unix(msg.Date, 0).UTC()
+		ts = txDate.Format(time.RFC3339)
 	}
 
 	senderID := int64(0)
 	if msg.From != nil {
 		senderID = msg.From.ID
 	}
+
 	log.Printf(
 		"bot inbound update_id=%d chat_id=%d message_id=%d sender_id=%d text=%q timestamp=%s",
 		update.UpdateID,
@@ -268,26 +263,78 @@ func (s *BotService) HandleWebhookUpdate(update TelegramUpdate) error {
 		ts,
 	)
 
-	s.mu.Lock()
-	s.messages = append(s.messages, BotMessage{
-		From:      chatID,
-		Message:   body,
-		Timestamp: ts,
-		Type:      "inbound",
-	})
-	s.mu.Unlock()
+	if err := s.recordMessage(chatID, strconv.FormatInt(msg.MessageID, 10), body, "inbound", txDate); err != nil {
+		log.Printf("record inbound message failed: %v", err)
+	}
+
+	if strings.HasPrefix(body, "/") {
+		if err := s.handleBotCommand(chatID, senderID, msg.MessageID, body, txDate); err != nil {
+			log.Printf("bot command handling failed: %v", err)
+		}
+	}
 	return nil
 }
 
-func (s *BotService) recordMessage(from, message, msgType string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.messages = append(s.messages, BotMessage{
-		From:      from,
-		Message:   message,
-		Timestamp: time.Now().UTC().Format(time.RFC3339),
-		Type:      msgType,
-	})
+func (s *BotService) handleBotCommand(chatID string, senderID int64, messageID int64, body string, txDate time.Time) error {
+	commandLine := strings.TrimSpace(body)
+	parts := strings.Fields(commandLine)
+	if len(parts) == 0 {
+		return nil
+	}
+
+	command := strings.ToLower(parts[0])
+	switch command {
+	case "/start", "/help":
+		return s.SendMessage(chatID, "Use /tx <amount> <description>. Example: /tx 12000 lunch")
+	case "/tx":
+		expSvc := s.expenseService()
+		if expSvc == nil {
+			return s.SendMessage(chatID, "Transaction service is not ready")
+		}
+		if senderID == 0 {
+			return s.SendMessage(chatID, "Unable to identify sender")
+		}
+		if len(parts) < 3 {
+			return s.SendMessage(chatID, "Invalid format. Use /tx <amount> <description>. Example: /tx 12000 lunch")
+		}
+
+		amount, err := strconv.ParseFloat(strings.ReplaceAll(parts[1], ",", ""), 64)
+		if err != nil || amount <= 0 {
+			return s.SendMessage(chatID, "Amount must be a positive number. Example: /tx 12000 lunch")
+		}
+
+		description := strings.TrimSpace(strings.Join(parts[2:], " "))
+		if description == "" {
+			return s.SendMessage(chatID, "Description is required. Example: /tx 12000 lunch")
+		}
+
+		telegramUserID := strconv.FormatInt(senderID, 10)
+		user, err := expSvc.GetOrCreateUserByTelegramID(telegramUserID)
+		if err != nil {
+			return err
+		}
+		if user == nil {
+			return fmt.Errorf("user not found")
+		}
+
+		msgRef := strconv.FormatInt(messageID, 10)
+		tx, err := expSvc.AddTransaction(user.ID, description, amount, txDate, "", msgRef, nil)
+		if err != nil {
+			return err
+		}
+
+		return s.SendMessage(chatID, fmt.Sprintf("Transaction added: %.2f - %s", tx.Amount, tx.Description))
+	default:
+		return nil
+	}
+}
+
+func (s *BotService) recordMessage(chatID, telegramMessageID, message, msgType string, createdAt time.Time) error {
+	expSvc := s.expenseService()
+	if expSvc == nil {
+		return fmt.Errorf("transaction service is not ready")
+	}
+	return expSvc.RecordBotMessage(chatID, telegramMessageID, message, msgType, createdAt)
 }
 
 func (s *BotService) sendTelegramMessage(chatID, text string) (*telegramAPIResponse, error) {
@@ -346,11 +393,10 @@ func (s *BotService) fetchUpdates(ctx context.Context, offset int64, timeoutSec 
 		timeoutSec = 30
 	}
 
-	requestTimeout := time.Duration(timeoutSec) * time.Second
-	log.Printf("calling telegram getUpdates with offset=%d timeout=%ds", offset, requestTimeout)
+	requestTimeout := time.Duration(timeoutSec+5) * time.Second
+	log.Printf("calling telegram getUpdates with offset=%d timeout=%ds", offset, timeoutSec)
 
-	pollCtx, cancel := context.WithCancel(ctx)
-	//pollCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+	pollCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 
 	payload := map[string]any{
@@ -370,7 +416,7 @@ func (s *BotService) fetchUpdates(ctx context.Context, offset int64, timeoutSec 
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := s.httpClient.Do(req)
+	resp, err := s.pollHTTPClient.Do(req)
 	if err != nil {
 		if pollCtx.Err() != nil {
 			return nil, pollCtx.Err()

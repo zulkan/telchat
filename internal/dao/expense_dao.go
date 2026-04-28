@@ -73,6 +73,29 @@ func (d *ExpenseDAO) CreateTransaction(tx *models.Transaction) error {
 	return d.db.Create(tx).Error
 }
 
+func (d *ExpenseDAO) CreateBotMessage(message *models.BotMessage) error {
+	return d.db.Create(message).Error
+}
+
+func (d *ExpenseDAO) ListBotMessages(limit int) ([]models.BotMessage, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	var messages []models.BotMessage
+	if err := d.db.Order("created_at desc").Limit(limit).Find(&messages).Error; err != nil {
+		return nil, err
+	}
+	return messages, nil
+}
+
+func (d *ExpenseDAO) DeleteBotMessagesByChatAndType(chatID, msgType string) (bool, error) {
+	res := d.db.Where("chat_id = ? AND type = ?", chatID, msgType).Delete(&models.BotMessage{})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected > 0, nil
+}
+
 func (d *ExpenseDAO) FindCategoryByID(userID uint, categoryID uint) (*models.Category, error) {
 	var cat models.Category
 	err := d.db.Where("id = ? AND user_id = ?", categoryID, userID).First(&cat).Error

@@ -17,6 +17,7 @@ func Connect(databaseURL string) (*gorm.DB, error) {
 
 	if err := database.AutoMigrate(
 		&models.User{},
+		&models.BotMessage{},
 		&models.VerificationToken{},
 		&models.LoginToken{},
 		&models.Wallet{},

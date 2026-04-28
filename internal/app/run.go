@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"telchat-go/internal/config"
+	"telchat-go/internal/dao"
 	"telchat-go/internal/db"
 	"telchat-go/internal/httpapi"
 	"telchat-go/internal/services"
@@ -27,6 +28,8 @@ func Run() error {
 	}
 
 	botSvc := services.NewBotService(cfg.BotToken, cfg.BotUpdateMode)
+	expenseDAO := dao.NewExpenseDAO(database)
+	botSvc.SetExpenseService(services.NewExpenseService(expenseDAO))
 	api := httpapi.NewServer(cfg, database, botSvc)
 	router := api.Router()
 

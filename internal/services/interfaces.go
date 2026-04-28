@@ -11,11 +11,12 @@ import (
 type BotServiceInterface interface {
 	Run(ctx context.Context) error
 	Status() map[string]string
-	Messages(limit int) []BotMessage
+	Messages(limit int) ([]models.BotMessage, error)
 	SendMessage(chatID, text string) error
 	SendVerificationMessage(phoneNumber, message string) (map[string]any, error)
 	DeleteVerificationMessages(phoneNumber string) bool
 	HandleWebhookUpdate(update TelegramUpdate) error
+	SetExpenseService(expSvc ExpenseServiceInterface)
 }
 
 type AuthServiceInterface interface {
@@ -42,6 +43,9 @@ type ExpenseServiceInterface interface {
 	CreateCategory(userID uint, name string) (*models.Category, error)
 	DeleteCategory(userID, categoryID uint) (bool, error)
 	SuggestCategories(userID uint, limit int) (map[string]any, error)
+	ListBotMessages(limit int) ([]models.BotMessage, error)
+	RecordBotMessage(chatID, telegramMessageID, message, msgType string, createdAt time.Time) error
+	DeleteBotMessagesByChatAndType(chatID, msgType string) (bool, error)
 }
 
 type BudgetServiceInterface interface {
@@ -84,6 +88,9 @@ type ExpenseDAOInterface interface {
 	CreateCategory(category *models.Category) error
 	DeleteCategory(userID, categoryID uint) (bool, error)
 	ListRecentTransactions(userID uint, limit int) ([]models.Transaction, error)
+	CreateBotMessage(message *models.BotMessage) error
+	ListBotMessages(limit int) ([]models.BotMessage, error)
+	DeleteBotMessagesByChatAndType(chatID, msgType string) (bool, error)
 }
 
 type BudgetDAOInterface interface {

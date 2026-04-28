@@ -14,6 +14,15 @@ type User struct {
 	Transactions []Transaction `json:"-"`
 }
 
+type BotMessage struct {
+	ID                uint      `gorm:"primaryKey" json:"id"`
+	ChatID            string    `gorm:"index;not null" json:"chat_id"`
+	TelegramMessageID string    `gorm:"index" json:"telegram_message_id"`
+	Message           string    `json:"message"`
+	Type              string    `gorm:"index;not null" json:"type"`
+	CreatedAt         time.Time `gorm:"index" json:"created_at"`
+}
+
 type VerificationToken struct {
 	ID          uint      `gorm:"primaryKey" json:"id"`
 	PhoneNumber string    `gorm:"index;not null" json:"phone_number"`

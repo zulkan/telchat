@@ -21,7 +21,12 @@ func (s *Server) registerBot(r *gin.Engine) {
 	})
 
 	group.GET("/messages", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"messages": s.botSvc.Messages(10)})
+		messages, err := s.botSvc.Messages(10)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"messages": messages})
 	})
 
 	group.POST("/send-message/:user_id", func(c *gin.Context) {
